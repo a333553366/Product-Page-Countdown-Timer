@@ -225,7 +225,8 @@ export const action = async ({ request }) => {
     const endsAt = new Date(Date.now() + totalMs).toISOString();
 
     const automaticBasicDiscount = {
-      title: "TempoPulse Flash Deal (10% Off)",
+      title: `TempoPulse Flash Deal 10% Off #${Date.now().toString().slice(-4)}`,
+
       startsAt,
       endsAt,
       customerGets: {
