@@ -224,7 +224,7 @@ export const action = async ({ request }) => {
     const startsAt = new Date().toISOString();
     const endsAt = new Date(Date.now() + totalMs).toISOString();
 
-    const basicAutomaticDiscount = {
+    const automaticBasicDiscount = {
       title: "TempoPulse Flash Deal (10% Off)",
       startsAt,
       endsAt,
@@ -240,8 +240,8 @@ export const action = async ({ request }) => {
     if (discountId) {
       const updateRes = await admin.graphql(
         `#graphql
-        mutation updateAutoDiscount($id: ID!, $basicAutomaticDiscount: DiscountAutomaticBasicInput!) {
-          discountAutomaticBasicUpdate(id: $id, basicAutomaticDiscount: $basicAutomaticDiscount) {
+        mutation updateAutoDiscount($id: ID!, $automaticBasicDiscount: DiscountAutomaticBasicInput!) {
+          discountAutomaticBasicUpdate(id: $id, automaticBasicDiscount: $automaticBasicDiscount) {
             automaticDiscountNode {
               id
             }
@@ -251,7 +251,7 @@ export const action = async ({ request }) => {
             }
           }
         }`,
-        { variables: { id: discountId, basicAutomaticDiscount } }
+        { variables: { id: discountId, automaticBasicDiscount } }
       );
       const updateJson = await updateRes.json();
       const updateNode = updateJson?.data?.discountAutomaticBasicUpdate?.automaticDiscountNode;
@@ -265,8 +265,8 @@ export const action = async ({ request }) => {
     if (!updatedExisting) {
       const createRes = await admin.graphql(
         `#graphql
-        mutation createAutoDiscount($basicAutomaticDiscount: DiscountAutomaticBasicInput!) {
-          discountAutomaticBasicCreate(basicAutomaticDiscount: $basicAutomaticDiscount) {
+        mutation createAutoDiscount($automaticBasicDiscount: DiscountAutomaticBasicInput!) {
+          discountAutomaticBasicCreate(automaticBasicDiscount: $automaticBasicDiscount) {
             automaticDiscountNode {
               id
             }
@@ -276,7 +276,7 @@ export const action = async ({ request }) => {
             }
           }
         }`,
-        { variables: { basicAutomaticDiscount } }
+        { variables: { automaticBasicDiscount } }
       );
       const createJson = await createRes.json();
       const createErrors = createJson?.data?.discountAutomaticBasicCreate?.userErrors || [];
