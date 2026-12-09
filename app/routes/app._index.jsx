@@ -33,8 +33,8 @@ const THEME_PRESETS = [
 ];
 
 const DEFAULT_SETTINGS = {
-  heading: "FLASH DEAL ENDS IN",
-  urgencyNote: "Order before the timer runs out to claim your special price.",
+  heading: "FLASH DEAL: 10% OFF ENDS IN",
+  urgencyNote: "10% discount is automatically applied at checkout before the timer runs out.",
   bgColor: "#fff5f5",
   borderColor: "#feb2b2",
   textColor: "#1a202c",
@@ -42,6 +42,10 @@ const DEFAULT_SETTINGS = {
   digitTextColor: "#ffffff",
   hours: "04",
   minutes: "30",
+  discountPercent: 10,
+  discountId: "",
+  endsAt: "",
+  active: false,
 };
 
 export const loader = async ({ request }) => {
@@ -112,8 +116,183 @@ export const loader = async ({ request }) => {
 export const action = async ({ request }) => {
   const { admin } = await authenticate.admin(request);
   const formData = await request.formData();
+  const intent = String(formData.get("intent") ?? "save");
 
   try {
+    const appRes = await admin.graphql(`
+      #graphql
+      query getAppInstallationAndSettings {
+        currentAppInstallation {
+          id
+          metafield(namespace: "product_timer", key: "settings") {
+            value
+          }
+        }
+      }
+    `);
+    const appData = await appRes.json();
+    const ownerId = appData?.data?.currentAppInstallation?.id;
+    const existingRaw = appData?.data?.currentAppInstallation?.metafield?.value;
+    const existingSettings = existingRaw
+      ? { ...DEFAULT_SETTINGS, ...JSON.parse(existingRaw) }
+      : { ...DEFAULT_SETTINGS };
+
+    if (!ownerId) {
+      return { success: false, error: "Cannot find currentAppInstallation ID." };
+    }
+
+    // 提前结束活动：删除自动折扣并关闭倒计时
+    if (intent === "stop") {
+      if (existingSettings.discountId) {
+        try {
+          await admin.graphql(
+            `#graphql
+            mutation deleteAutoDiscount($id: ID!) {
+              discountAutomaticDelete(id: $id) {
+                deletedAutomaticDiscountId
+                userErrors {
+                  field
+                  message
+                }
+              }
+            }`,
+            { variables: { id: existingSettings.discountId } }
+          );
+        } catch (delErr) {
+          console.error("Failed to delete automatic discount:", delErr);
+        }
+      }
+
+      const stoppedPayload = {
+        ...existingSettings,
+        discountId: "",
+        endsAt: "",
+        active: false,
+      };
+
+      const stopRes = await admin.graphql(
+        `#graphql
+        mutation setProductTimerSettings($metafields: [MetafieldsSetInput!]!) {
+          metafieldsSet(metafields: $metafields) {
+            metafields {
+              id
+              key
+              value
+            }
+            userErrors {
+              field
+              message
+            }
+          }
+        }`,
+        {
+          variables: {
+            metafields: [
+              {
+                ownerId,
+                namespace: "product_timer",
+                key: "settings",
+                type: "json",
+                value: JSON.stringify(stoppedPayload),
+              },
+            ],
+          },
+        }
+      );
+
+      const stopJson = await stopRes.json();
+      const stopErrors = stopJson?.data?.metafieldsSet?.userErrors || [];
+      if (stopErrors.length > 0) {
+        return {
+          success: false,
+          error: stopErrors.map((e) => e.message).join("; "),
+        };
+      }
+
+      return { success: true, stopped: true, savedSettings: stoppedPayload };
+    }
+
+    // 保存并启动倒计时 + 自动创建/更新 10% OFF 自动折扣
+    const hoursNum = Math.max(0, Math.min(99, parseInt(String(formData.get("hours") ?? "0"), 10) || 0));
+    const minutesNum = Math.max(0, Math.min(59, parseInt(String(formData.get("minutes") ?? "0"), 10) || 0));
+    const totalMs = (hoursNum * 60 + minutesNum) * 60 * 1000;
+
+    if (totalMs <= 0) {
+      return { success: false, error: "Countdown duration must be at least 1 minute." };
+    }
+
+    const startsAt = new Date().toISOString();
+    const endsAt = new Date(Date.now() + totalMs).toISOString();
+
+    const basicAutomaticDiscount = {
+      title: "TempoPulse Flash Deal (10% Off)",
+      startsAt,
+      endsAt,
+      customerGets: {
+        value: { percentage: 0.1 },
+        items: { all: true },
+      },
+    };
+
+    let discountId = existingSettings.discountId || "";
+    let updatedExisting = false;
+
+    if (discountId) {
+      const updateRes = await admin.graphql(
+        `#graphql
+        mutation updateAutoDiscount($id: ID!, $basicAutomaticDiscount: DiscountAutomaticBasicInput!) {
+          discountAutomaticBasicUpdate(id: $id, basicAutomaticDiscount: $basicAutomaticDiscount) {
+            automaticDiscountNode {
+              id
+            }
+            userErrors {
+              field
+              message
+            }
+          }
+        }`,
+        { variables: { id: discountId, basicAutomaticDiscount } }
+      );
+      const updateJson = await updateRes.json();
+      const updateNode = updateJson?.data?.discountAutomaticBasicUpdate?.automaticDiscountNode;
+      const updateErrors = updateJson?.data?.discountAutomaticBasicUpdate?.userErrors || [];
+      if (updateNode?.id && updateErrors.length === 0) {
+        discountId = updateNode.id;
+        updatedExisting = true;
+      }
+    }
+
+    if (!updatedExisting) {
+      const createRes = await admin.graphql(
+        `#graphql
+        mutation createAutoDiscount($basicAutomaticDiscount: DiscountAutomaticBasicInput!) {
+          discountAutomaticBasicCreate(basicAutomaticDiscount: $basicAutomaticDiscount) {
+            automaticDiscountNode {
+              id
+            }
+            userErrors {
+              field
+              message
+            }
+          }
+        }`,
+        { variables: { basicAutomaticDiscount } }
+      );
+      const createJson = await createRes.json();
+      const createErrors = createJson?.data?.discountAutomaticBasicCreate?.userErrors || [];
+      const createdId = createJson?.data?.discountAutomaticBasicCreate?.automaticDiscountNode?.id;
+
+      if (createErrors.length > 0 || !createdId) {
+        return {
+          success: false,
+          error:
+            createErrors.map((e) => `${e.field?.join(".") || "discount"}: ${e.message}`).join("; ") ||
+            "Failed to create automatic 10% discount.",
+        };
+      }
+      discountId = createdId;
+    }
+
     const payload = {
       heading: String(formData.get("heading") ?? DEFAULT_SETTINGS.heading),
       urgencyNote: String(formData.get("urgencyNote") ?? ""),
@@ -122,24 +301,13 @@ export const action = async ({ request }) => {
       textColor: String(formData.get("textColor") ?? DEFAULT_SETTINGS.textColor),
       digitBgColor: String(formData.get("digitBgColor") ?? DEFAULT_SETTINGS.digitBgColor),
       digitTextColor: String(formData.get("digitTextColor") ?? DEFAULT_SETTINGS.digitTextColor),
-      hours: String(formData.get("hours") ?? DEFAULT_SETTINGS.hours),
-      minutes: String(formData.get("minutes") ?? DEFAULT_SETTINGS.minutes),
+      hours: String(hoursNum).padStart(2, "0"),
+      minutes: String(minutesNum).padStart(2, "0"),
+      discountPercent: 10,
+      discountId,
+      endsAt,
+      active: true,
     };
-
-    const appRes = await admin.graphql(`
-      #graphql
-      query getAppInstallationId {
-        currentAppInstallation {
-          id
-        }
-      }
-    `);
-    const appData = await appRes.json();
-    const ownerId = appData?.data?.currentAppInstallation?.id;
-
-    if (!ownerId) {
-      return { success: false, error: "Cannot find currentAppInstallation ID." };
-    }
 
     const setRes = await admin.graphql(
       `#graphql
@@ -183,7 +351,9 @@ export const action = async ({ request }) => {
     const savedValue = setJson?.data?.metafieldsSet?.metafields?.[0]?.value;
     return { success: true, savedSettings: savedValue ? JSON.parse(savedValue) : payload };
   } catch (err) {
-    return { success: false, error: err?.message || "Failed to save settings." };
+    const bodyText = err instanceof Response ? await err.text() : "";
+    console.error("Save timer settings error:", err?.status, bodyText || err);
+    return { success: false, error: bodyText || err?.message || "Failed to save settings." };
   }
 };
 
@@ -202,6 +372,8 @@ export default function ProductTimerIndex() {
   const [digitTextColor, setDigitTextColor] = useState(settings.digitTextColor);
   const [hours, setHours] = useState(settings.hours);
   const [minutes, setMinutes] = useState(settings.minutes);
+  const [endsAt, setEndsAt] = useState(settings.endsAt || "");
+  const [isActive, setIsActive] = useState(Boolean(settings.active));
   const [selectedProductIndex, setSelectedProductIndex] = useState(0);
   const [saved, setSaved] = useState(false);
 
@@ -216,6 +388,8 @@ export default function ProductTimerIndex() {
     setDigitTextColor(data.digitTextColor ?? DEFAULT_SETTINGS.digitTextColor);
     setHours(data.hours ?? DEFAULT_SETTINGS.hours);
     setMinutes(data.minutes ?? DEFAULT_SETTINGS.minutes);
+    setEndsAt(data.endsAt ?? "");
+    setIsActive(Boolean(data.active));
   };
 
   useEffect(() => {
@@ -223,6 +397,7 @@ export default function ProductTimerIndex() {
   }, [settings]);
 
   const isSaving = navigation.state === "submitting";
+  const isDealLive = isActive && endsAt && new Date(endsAt).getTime() > Date.now();
 
   useEffect(() => {
     if (actionData?.success) {
@@ -230,7 +405,7 @@ export default function ProductTimerIndex() {
         syncFormFromData(actionData.savedSettings);
       }
       setSaved(true);
-      const timer = setTimeout(() => setSaved(false), 3000);
+      const timer = setTimeout(() => setSaved(false), 4000);
       return () => clearTimeout(timer);
     }
   }, [actionData]);
@@ -245,9 +420,13 @@ export default function ProductTimerIndex() {
 
   const handleSave = () => {
     submit(
-      { heading, urgencyNote, bgColor, borderColor, textColor, digitBgColor, digitTextColor, hours, minutes },
+      { intent: "save", heading, urgencyNote, bgColor, borderColor, textColor, digitBgColor, digitTextColor, hours, minutes },
       { method: "post" }
     );
+  };
+
+  const handleStop = () => {
+    submit({ intent: "stop" }, { method: "post" });
   };
 
   const currentProduct = storeProducts[selectedProductIndex] || {
@@ -255,6 +434,8 @@ export default function ProductTimerIndex() {
     price: "0.00",
     image: null,
   };
+
+  const discountedPrice = (parseFloat(currentProduct.price || "0") * 0.9).toFixed(2);
 
   return (
     <div style={{ padding: "28px 32px", minHeight: "100vh", backgroundColor: "#f1f2f4", fontFamily: "-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif", color: "#1a1c1d" }}>
@@ -264,23 +445,43 @@ export default function ProductTimerIndex() {
           <div>
             <div style={{ display: "flex", alignItems: "center", gap: "10px" }}>
               <h1 style={{ fontSize: "20px", fontWeight: "700", margin: 0, letterSpacing: "-0.3px" }}>Product Page Countdown Timer</h1>
-              <span style={{ backgroundColor: "#e3f1df", color: "#108043", fontSize: "11px", fontWeight: "700", padding: "3px 10px", borderRadius: "20px" }}>AUTO ABOVE PRODUCT TITLE</span>
+              <span style={{ backgroundColor: "#e3f1df", color: "#108043", fontSize: "11px", fontWeight: "700", padding: "3px 10px", borderRadius: "20px" }}>AUTO 10% OFF DISCOUNT</span>
             </div>
-            <p style={{ fontSize: "13px", color: "#616a75", margin: "4px 0 0 0" }}>Automatically displays an urgency countdown card right above your product title on all product pages.</p>
+            <p style={{ fontSize: "13px", color: "#616a75", margin: "4px 0 0 0" }}>Automatically creates a real 10% off storewide Shopify discount synced with your product page countdown timer.</p>
           </div>
-          <button
-            type="button"
-            onClick={handleSave}
-            disabled={isSaving}
-            style={{ backgroundColor: isSaving ? "#8c9196" : "#111213", color: "#ffffff", border: "none", padding: "11px 26px", borderRadius: "8px", fontSize: "14px", fontWeight: "600", cursor: isSaving ? "not-allowed" : "pointer", boxShadow: "0 2px 6px rgba(0,0,0,0.12)" }}
-          >
-            {isSaving ? "Saving Changes..." : (saved ? "✓ Saved to Store" : "Save & Publish")}
-          </button>
+          <div style={{ display: "flex", gap: "10px", alignItems: "center" }}>
+            {isDealLive && (
+              <button
+                type="button"
+                onClick={handleStop}
+                disabled={isSaving}
+                style={{ backgroundColor: "#ffffff", color: "#b91c1c", border: "1px solid #fca5a5", padding: "11px 18px", borderRadius: "8px", fontSize: "14px", fontWeight: "600", cursor: isSaving ? "not-allowed" : "pointer" }}
+              >
+                End Deal
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={handleSave}
+              disabled={isSaving}
+              style={{ backgroundColor: isSaving ? "#8c9196" : "#111213", color: "#ffffff", border: "none", padding: "11px 26px", borderRadius: "8px", fontSize: "14px", fontWeight: "600", cursor: isSaving ? "not-allowed" : "pointer", boxShadow: "0 2px 6px rgba(0,0,0,0.12)" }}
+            >
+              {isSaving ? "Saving..." : (saved ? "✓ Saved & Synced" : "Save & Publish (10% Off)")}
+            </button>
+          </div>
         </div>
+
+        {isDealLive && (
+          <div style={{ padding: "12px 18px", backgroundColor: "#eff6ff", border: "1px solid #bfdbfe", borderRadius: "10px", marginBottom: "20px", color: "#1e3a8a", fontSize: "13.5px", fontWeight: "500" }}>
+            Active Deal: <strong>10% Automatic Discount</strong> is live at checkout and expires at <strong>{new Date(endsAt).toLocaleString()}</strong>.
+          </div>
+        )}
 
         {saved && (
           <div style={{ padding: "14px 18px", backgroundColor: "#e3f1df", border: "1px solid #9bc995", borderRadius: "10px", marginBottom: "20px", color: "#108043", fontSize: "14px", fontWeight: "500" }}>
-            ✓ Settings updated! Your product page countdown timer is now live above the product title.
+            {actionData?.stopped
+              ? "✓ Deal ended and the automatic 10% discount has been removed."
+              : "✓ Settings updated! Your 10% automatic discount and product page countdown timer are now live."}
           </div>
         )}
 
@@ -323,7 +524,7 @@ export default function ProductTimerIndex() {
             </div>
 
             <div style={{ background: "#ffffff", borderRadius: "12px", padding: "22px", border: "1px solid #e3e5e7", boxShadow: "0 1px 3px rgba(0,0,0,0.04)" }}>
-              <h3 style={{ fontSize: "15px", fontWeight: "700", margin: "0 0 16px 0" }}>Content & Countdown Duration</h3>
+              <h3 style={{ fontSize: "15px", fontWeight: "700", margin: "0 0 16px 0" }}>Content & Countdown Duration (Auto 10% Off)</h3>
               <div style={{ marginBottom: "14px" }}>
                 <label style={{ display: "block", fontSize: "13px", fontWeight: "600", marginBottom: "6px", color: "#303336" }}>Badge Headline</label>
                 <input type="text" value={heading} onChange={(e) => setHeading(e.target.value)} style={{ width: "100%", padding: "10px 12px", borderRadius: "8px", border: "1px solid #c9cccf", fontSize: "14px", boxSizing: "border-box" }} />
@@ -382,7 +583,7 @@ export default function ProductTimerIndex() {
           <div style={{ background: "#ffffff", borderRadius: "12px", padding: "24px", border: "1px solid #e3e5e7", boxShadow: "0 4px 12px rgba(0,0,0,0.05)", position: "sticky", top: "24px" }}>
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "14px", paddingBottom: "12px", borderBottom: "1px solid #f0f1f3" }}>
               <span style={{ fontSize: "12px", fontWeight: "700", color: "#616a75", textTransform: "uppercase", letterSpacing: "0.5px" }}>Live Store Product Preview</span>
-              <span style={{ fontSize: "11px", color: "#108043", backgroundColor: "#e3f1df", padding: "2px 8px", borderRadius: "6px", fontWeight: "600" }}>Above Product Title</span>
+              <span style={{ fontSize: "11px", color: "#108043", backgroundColor: "#e3f1df", padding: "2px 8px", borderRadius: "6px", fontWeight: "600" }}>10% Off at Checkout</span>
             </div>
 
             {storeProducts.length > 0 && (
@@ -453,7 +654,11 @@ export default function ProductTimerIndex() {
                 <div>
                   <div style={{ fontSize: "11px", color: "#8c9196", textTransform: "uppercase", letterSpacing: "0.5px", marginBottom: "2px" }}>STOREFRONT PRODUCT</div>
                   <div style={{ fontSize: "18px", fontWeight: "700", color: "#111213", marginBottom: "2px" }}>{currentProduct.title}</div>
-                  <div style={{ fontSize: "15px", fontWeight: "600", color: "#303336" }}>${currentProduct.price}</div>
+                  <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
+                    <span style={{ fontSize: "15px", fontWeight: "700", color: "#108043" }}>${discountedPrice}</span>
+                    <span style={{ fontSize: "13px", color: "#8c9196", textDecoration: "line-through" }}>${currentProduct.price}</span>
+                    <span style={{ fontSize: "11px", fontWeight: "700", color: "#108043", backgroundColor: "#e3f1df", padding: "1px 6px", borderRadius: "4px" }}>-10%</span>
+                  </div>
                 </div>
               </div>
 

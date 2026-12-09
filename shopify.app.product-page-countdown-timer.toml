@@ -6,7 +6,7 @@ application_url = "https://productpagecountdowntimer.online"
 embedded = true
 
 [access_scopes]
-scopes = "read_products,write_products"
+scopes = "read_products,write_products,read_discounts,write_discounts"
 optional_scopes = [ ]
 use_legacy_install_flow = false
 

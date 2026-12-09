@@ -1,20 +1,21 @@
 ﻿{% if request.page_type == 'product' %}
 {% assign cfg = app.metafields.product_timer.settings.value %}
-{% assign heading = cfg.heading | default: 'FLASH DEAL ENDS IN' %}
-{% assign note = cfg.urgencyNote | default: 'Order before the timer runs out to claim your special price.' %}
+{% assign is_active = cfg.active %}
+{% assign ends_at = cfg.endsAt %}
+
+{% if is_active == true and ends_at != blank %}
+{% assign heading = cfg.heading | default: 'FLASH DEAL: 10% OFF ENDS IN' %}
+{% assign note = cfg.urgencyNote | default: '10% discount is automatically applied at checkout before the timer runs out.' %}
 {% assign bg_color = cfg.bgColor | default: '#fff5f5' %}
 {% assign border_color = cfg.borderColor | default: '#feb2b2' %}
 {% assign text_color = cfg.textColor | default: '#1a202c' %}
 {% assign digit_bg = cfg.digitBgColor | default: '#e53e3e' %}
 {% assign digit_text = cfg.digitTextColor | default: '#ffffff' %}
-{% assign init_hours = cfg.hours | default: '04' | plus: 0 %}
-{% assign init_mins = cfg.minutes | default: '30' | plus: 0 %}
 
 <div
   id="pp-countdown-wrapper"
   class="pp-countdown-card"
-  data-hours="{{ init_hours }}"
-  data-mins="{{ init_mins }}"
+  data-ends-at="{{ ends_at | escape }}"
   style="
     background: {{ bg_color }};
     border: 1.5px solid {{ border_color }};
@@ -40,17 +41,17 @@
 
     <div style="display: flex; align-items: center; gap: 6px;">
       <div style="background: {{ digit_bg }}; color: {{ digit_text }}; padding: 8px 10px; border-radius: 8px; min-width: 46px; text-align: center; box-shadow: 0 2px 6px rgba(0,0,0,0.12);">
-        <div class="pp-cd-hrs" style="font-size: 18px; font-weight: 800; line-height: 1.1; font-variant-numeric: tabular-nums;">{{ init_hours }}</div>
+        <div class="pp-cd-hrs" style="font-size: 18px; font-weight: 800; line-height: 1.1; font-variant-numeric: tabular-nums;">00</div>
         <div style="font-size: 9px; font-weight: 600; opacity: 0.85; margin-top: 2px; letter-spacing: 0.5px;">HRS</div>
       </div>
       <span style="font-weight: 800; font-size: 16px; opacity: 0.6;">:</span>
       <div style="background: {{ digit_bg }}; color: {{ digit_text }}; padding: 8px 10px; border-radius: 8px; min-width: 46px; text-align: center; box-shadow: 0 2px 6px rgba(0,0,0,0.12);">
-        <div class="pp-cd-mins" style="font-size: 18px; font-weight: 800; line-height: 1.1; font-variant-numeric: tabular-nums;">{{ init_mins }}</div>
+        <div class="pp-cd-mins" style="font-size: 18px; font-weight: 800; line-height: 1.1; font-variant-numeric: tabular-nums;">00</div>
         <div style="font-size: 9px; font-weight: 600; opacity: 0.85; margin-top: 2px; letter-spacing: 0.5px;">MIN</div>
       </div>
       <span style="font-weight: 800; font-size: 16px; opacity: 0.6;">:</span>
       <div style="background: {{ digit_bg }}; color: {{ digit_text }}; padding: 8px 10px; border-radius: 8px; min-width: 46px; text-align: center; box-shadow: 0 2px 6px rgba(0,0,0,0.12);">
-        <div class="pp-cd-secs" style="font-size: 18px; font-weight: 800; line-height: 1.1; font-variant-numeric: tabular-nums;">59</div>
+        <div class="pp-cd-secs" style="font-size: 18px; font-weight: 800; line-height: 1.1; font-variant-numeric: tabular-nums;">00</div>
         <div style="font-size: 9px; font-weight: 600; opacity: 0.85; margin-top: 2px; letter-spacing: 0.5px;">SEC</div>
       </div>
     </div>
@@ -71,7 +72,12 @@
     var card = document.getElementById('pp-countdown-wrapper');
     if (!card || card.dataset.mounted) return;
 
-    // 自动匹配主流 Shopify 主题（Dawn, Debut, Prestige, Impulse 等）的产品标题容器
+    var endTime = new Date(card.dataset.endsAt).getTime();
+    if (!endTime || isNaN(endTime) || endTime <= Date.now()) {
+      card.style.display = 'none';
+      return;
+    }
+
     var titleSelectors = [
       '.product__title',
       '.product-single__title',
@@ -93,29 +99,31 @@
     if (targetEl && targetEl.parentNode) {
       targetEl.parentNode.insertBefore(card, targetEl);
     }
-    card.style.display = 'block';
-    card.dataset.mounted = 'true';
 
-    // 启动毫秒级精准倒数
-    var h = parseInt(card.dataset.hours || '4', 10);
-    var m = parseInt(card.dataset.mins || '30', 10);
-    var totalSeconds = (h * 3600) + (m * 60);
     var hrsEl = card.querySelector('.pp-cd-hrs');
     var minsEl = card.querySelector('.pp-cd-mins');
     var secsEl = card.querySelector('.pp-cd-secs');
+    var timerId = null;
 
     function tick() {
-      if (totalSeconds <= 0) totalSeconds = (h * 3600) + (m * 60);
-      var ch = Math.floor(totalSeconds / 3600);
-      var cm = Math.floor((totalSeconds % 3600) / 60);
-      var cs = totalSeconds % 60;
+      var remainingSeconds = Math.floor((endTime - Date.now()) / 1000);
+      if (remainingSeconds <= 0) {
+        card.style.display = 'none';
+        if (timerId) clearInterval(timerId);
+        return;
+      }
+      var ch = Math.floor(remainingSeconds / 3600);
+      var cm = Math.floor((remainingSeconds % 3600) / 60);
+      var cs = remainingSeconds % 60;
       if (hrsEl) hrsEl.textContent = String(ch).padStart(2, '0');
       if (minsEl) minsEl.textContent = String(cm).padStart(2, '0');
       if (secsEl) secsEl.textContent = String(cs).padStart(2, '0');
-      totalSeconds--;
     }
+
     tick();
-    setInterval(tick, 1000);
+    card.style.display = 'block';
+    card.dataset.mounted = 'true';
+    timerId = setInterval(tick, 1000);
   }
 
   if (document.readyState === 'loading') {
@@ -125,6 +133,7 @@
   }
 })();
 </script>
+{% endif %}
 {% endif %}
 
 {% schema %}
