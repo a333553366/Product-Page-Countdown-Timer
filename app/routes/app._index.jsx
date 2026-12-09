@@ -32,21 +32,23 @@ const THEME_PRESETS = [
   },
 ];
 
+const DEFAULT_SETTINGS = {
+  heading: "FLASH DEAL ENDS IN",
+  urgencyNote: "Order before the timer runs out to claim your special price.",
+  bgColor: "#fff5f5",
+  borderColor: "#feb2b2",
+  textColor: "#1a202c",
+  digitBgColor: "#e53e3e",
+  digitTextColor: "#ffffff",
+  hours: "04",
+  minutes: "30",
+};
+
 export const loader = async ({ request }) => {
   const { admin } = await authenticate.admin(request);
 
   let storeProducts = [];
-  let settings = {
-    heading: "FLASH DEAL ENDS IN",
-    urgencyNote: "Order before the timer runs out to claim your special price.",
-    bgColor: "#fff5f5",
-    borderColor: "#feb2b2",
-    textColor: "#1a202c",
-    digitBgColor: "#e53e3e",
-    digitTextColor: "#ffffff",
-    hours: "04",
-    minutes: "30",
-  };
+  let settings = { ...DEFAULT_SETTINGS };
 
   try {
     const metaResponse = await admin.graphql(`
@@ -113,15 +115,15 @@ export const action = async ({ request }) => {
 
   try {
     const payload = {
-      heading: formData.get("heading") || "FLASH DEAL ENDS IN",
-      urgencyNote: formData.get("urgencyNote") || "",
-      bgColor: formData.get("bgColor") || "#fff5f5",
-      borderColor: formData.get("borderColor") || "#feb2b2",
-      textColor: formData.get("textColor") || "#1a202c",
-      digitBgColor: formData.get("digitBgColor") || "#e53e3e",
-      digitTextColor: formData.get("digitTextColor") || "#ffffff",
-      hours: formData.get("hours") || "04",
-      minutes: formData.get("minutes") || "30",
+      heading: String(formData.get("heading") ?? DEFAULT_SETTINGS.heading),
+      urgencyNote: String(formData.get("urgencyNote") ?? ""),
+      bgColor: String(formData.get("bgColor") ?? DEFAULT_SETTINGS.bgColor),
+      borderColor: String(formData.get("borderColor") ?? DEFAULT_SETTINGS.borderColor),
+      textColor: String(formData.get("textColor") ?? DEFAULT_SETTINGS.textColor),
+      digitBgColor: String(formData.get("digitBgColor") ?? DEFAULT_SETTINGS.digitBgColor),
+      digitTextColor: String(formData.get("digitTextColor") ?? DEFAULT_SETTINGS.digitTextColor),
+      hours: String(formData.get("hours") ?? DEFAULT_SETTINGS.hours),
+      minutes: String(formData.get("minutes") ?? DEFAULT_SETTINGS.minutes),
     };
 
     const appRes = await admin.graphql(`
@@ -135,36 +137,53 @@ export const action = async ({ request }) => {
     const appData = await appRes.json();
     const ownerId = appData?.data?.currentAppInstallation?.id;
 
-    if (ownerId) {
-      await admin.graphql(
-        `#graphql
-        mutation setProductTimerSettings($metafields: [MetafieldsSetInput!]!) {
-          metafieldsSet(metafields: $metafields) {
-            metafields {
-              key
-              value
-            }
-          }
-        }`,
-        {
-          variables: {
-            metafields: [
-              {
-                ownerId,
-                namespace: "product_timer",
-                key: "settings",
-                type: "json",
-                value: JSON.stringify(payload),
-              },
-            ],
-          },
-        }
-      );
+    if (!ownerId) {
+      return { success: false, error: "Cannot find currentAppInstallation ID." };
     }
 
-    return { success: true };
+    const setRes = await admin.graphql(
+      `#graphql
+      mutation setProductTimerSettings($metafields: [MetafieldsSetInput!]!) {
+        metafieldsSet(metafields: $metafields) {
+          metafields {
+            id
+            key
+            value
+          }
+          userErrors {
+            field
+            message
+          }
+        }
+      }`,
+      {
+        variables: {
+          metafields: [
+            {
+              ownerId,
+              namespace: "product_timer",
+              key: "settings",
+              type: "json",
+              value: JSON.stringify(payload),
+            },
+          ],
+        },
+      }
+    );
+
+    const setJson = await setRes.json();
+    const userErrors = setJson?.data?.metafieldsSet?.userErrors || [];
+    if (userErrors.length > 0) {
+      return {
+        success: false,
+        error: userErrors.map((e) => `${e.field?.join(".") || "metafield"}: ${e.message}`).join("; "),
+      };
+    }
+
+    const savedValue = setJson?.data?.metafieldsSet?.metafields?.[0]?.value;
+    return { success: true, savedSettings: savedValue ? JSON.parse(savedValue) : payload };
   } catch (err) {
-    return { success: false, error: err?.message };
+    return { success: false, error: err?.message || "Failed to save settings." };
   }
 };
 
@@ -186,22 +205,30 @@ export default function ProductTimerIndex() {
   const [selectedProductIndex, setSelectedProductIndex] = useState(0);
   const [saved, setSaved] = useState(false);
 
+  const syncFormFromData = (data) => {
+    if (!data) return;
+    setHeading(data.heading ?? DEFAULT_SETTINGS.heading);
+    setUrgencyNote(data.urgencyNote ?? "");
+    setBgColor(data.bgColor ?? DEFAULT_SETTINGS.bgColor);
+    setBorderColor(data.borderColor ?? DEFAULT_SETTINGS.borderColor);
+    setTextColor(data.textColor ?? DEFAULT_SETTINGS.textColor);
+    setDigitBgColor(data.digitBgColor ?? DEFAULT_SETTINGS.digitBgColor);
+    setDigitTextColor(data.digitTextColor ?? DEFAULT_SETTINGS.digitTextColor);
+    setHours(data.hours ?? DEFAULT_SETTINGS.hours);
+    setMinutes(data.minutes ?? DEFAULT_SETTINGS.minutes);
+  };
+
   useEffect(() => {
-    setHeading(settings.heading);
-    setUrgencyNote(settings.urgencyNote);
-    setBgColor(settings.bgColor);
-    setBorderColor(settings.borderColor);
-    setTextColor(settings.textColor);
-    setDigitBgColor(settings.digitBgColor);
-    setDigitTextColor(settings.digitTextColor);
-    setHours(settings.hours);
-    setMinutes(settings.minutes);
+    syncFormFromData(settings);
   }, [settings]);
 
   const isSaving = navigation.state === "submitting";
 
   useEffect(() => {
     if (actionData?.success) {
+      if (actionData.savedSettings) {
+        syncFormFromData(actionData.savedSettings);
+      }
       setSaved(true);
       const timer = setTimeout(() => setSaved(false), 3000);
       return () => clearTimeout(timer);
@@ -232,8 +259,7 @@ export default function ProductTimerIndex() {
   return (
     <div style={{ padding: "28px 32px", minHeight: "100vh", backgroundColor: "#f1f2f4", fontFamily: "-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif", color: "#1a1c1d" }}>
       <div style={{ maxWidth: "1080px", margin: "0 auto" }}>
-        
-        {/* 顶部通栏 */}
+
         <div style={{ background: "#ffffff", padding: "20px 24px", borderRadius: "12px", border: "1px solid #e3e5e7", boxShadow: "0 1px 3px rgba(0,0,0,0.04)", marginBottom: "24px", display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: "16px" }}>
           <div>
             <div style={{ display: "flex", alignItems: "center", gap: "10px" }}>
@@ -242,9 +268,9 @@ export default function ProductTimerIndex() {
             </div>
             <p style={{ fontSize: "13px", color: "#616a75", margin: "4px 0 0 0" }}>Automatically displays an urgency countdown card right above your product title on all product pages.</p>
           </div>
-          <button 
+          <button
             type="button"
-            onClick={handleSave} 
+            onClick={handleSave}
             disabled={isSaving}
             style={{ backgroundColor: isSaving ? "#8c9196" : "#111213", color: "#ffffff", border: "none", padding: "11px 26px", borderRadius: "8px", fontSize: "14px", fontWeight: "600", cursor: isSaving ? "not-allowed" : "pointer", boxShadow: "0 2px 6px rgba(0,0,0,0.12)" }}
           >
@@ -258,10 +284,14 @@ export default function ProductTimerIndex() {
           </div>
         )}
 
-        {/* 主体双栏布局 */}
+        {actionData && actionData.success === false && (
+          <div style={{ padding: "14px 18px", backgroundColor: "#fff4f4", border: "1px solid #f5c2c7", borderRadius: "10px", marginBottom: "20px", color: "#842029", fontSize: "14px", fontWeight: "500" }}>
+            ✗ Save failed: {actionData.error || "Unknown error"}
+          </div>
+        )}
+
         <div style={{ display: "grid", gridTemplateColumns: "1.1fr 0.9fr", gap: "24px", alignItems: "start" }}>
-          
-          {/* 左侧：配置面板 */}
+
           <div style={{ display: "flex", flexDirection: "column", gap: "20px" }}>
             <div style={{ background: "#ffffff", borderRadius: "12px", padding: "22px", border: "1px solid #e3e5e7", boxShadow: "0 1px 3px rgba(0,0,0,0.04)" }}>
               <h3 style={{ fontSize: "15px", fontWeight: "700", margin: "0 0 4px 0" }}>Quick Theme Presets</h3>
@@ -349,7 +379,6 @@ export default function ProductTimerIndex() {
             </div>
           </div>
 
-          {/* 右侧：读取店铺真实商品的实景预览 */}
           <div style={{ background: "#ffffff", borderRadius: "12px", padding: "24px", border: "1px solid #e3e5e7", boxShadow: "0 4px 12px rgba(0,0,0,0.05)", position: "sticky", top: "24px" }}>
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "14px", paddingBottom: "12px", borderBottom: "1px solid #f0f1f3" }}>
               <span style={{ fontSize: "12px", fontWeight: "700", color: "#616a75", textTransform: "uppercase", letterSpacing: "0.5px" }}>Live Store Product Preview</span>
