@@ -2,17 +2,17 @@
 
 client_id = "bfbdefc823785d0d0ab32ff97caf2501"
 name = "TempoPulse: Product Countdown"
-application_url = "https://product-page-countdown-timer.onrender.com"
+application_url = "https://productpagecountdowntimer.online"
 embedded = true
 
 [access_scopes]
-scopes = "read_products"
+scopes = "read_products,write_products"
 optional_scopes = [ ]
 use_legacy_install_flow = false
 
 [auth]
 redirect_urls = [
-  "https://product-page-countdown-timer.onrender.com/auth/callback"
+  "https://productpagecountdowntimer.online/auth/callback"
 ]
 
 [webhooks]
