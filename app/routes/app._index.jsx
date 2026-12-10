@@ -78,10 +78,11 @@ export const loader = async ({ request }) => {
     const prodResponse = await admin.graphql(`
       #graphql
       query getStoreProductsForPreview {
-        products(first: 10) {
+        products(first: 20, query: "gift_card:false") {
           nodes {
             id
             title
+            isGiftCard
             featuredMedia {
               preview {
                 image {
@@ -99,7 +100,9 @@ export const loader = async ({ request }) => {
       }
     `);
     const prodJson = await prodResponse.json();
-    const nodes = prodJson?.data?.products?.nodes || [];
+    const nodes = (prodJson?.data?.products?.nodes || [])
+      .filter((p) => !p.isGiftCard)
+      .slice(0, 10);
     storeProducts = nodes.map((p) => ({
       id: p.id,
       title: p.title,
@@ -226,7 +229,6 @@ export const action = async ({ request }) => {
 
     const automaticBasicDiscount = {
       title: `TempoPulse Flash Deal 10% Off #${Date.now().toString().slice(-4)}`,
-
       startsAt,
       endsAt,
       customerGets: {
