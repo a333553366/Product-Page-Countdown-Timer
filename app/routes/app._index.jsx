@@ -1,6 +1,13 @@
 ﻿import { useState, useEffect } from "react";
 import { useSubmit, useLoaderData, useActionData, useNavigation } from "react-router";
-import { authenticate } from "../shopify.server";
+import {
+  authenticate,
+  MONTHLY_PLAN,
+  ANNUAL_PLAN,
+} from "../shopify.server";
+
+// 正式上线收费设为 false；若需在开发店测试订阅流程可临时改为 true
+const IS_TEST_BILLING = false;
 
 const THEME_PRESETS = [
   {
@@ -49,11 +56,26 @@ const DEFAULT_SETTINGS = {
 };
 
 export const loader = async ({ request }) => {
-  const { admin } = await authenticate.admin(request);
+  const { admin, billing } = await authenticate.admin(request);
 
+  let hasActivePayment = false;
   let storeProducts = [];
   let settings = { ...DEFAULT_SETTINGS };
 
+  // 1. 检查当前店铺订阅状态
+  try {
+    if (billing && typeof billing.check === "function") {
+      const billingCheck = await billing.check({
+        plans: [MONTHLY_PLAN, ANNUAL_PLAN],
+        isTest: IS_TEST_BILLING,
+      });
+      hasActivePayment = Boolean(billingCheck?.hasActivePayment);
+    }
+  } catch (billingErr) {
+    console.warn("Billing check bypassed:", billingErr?.message || billingErr);
+  }
+
+  // 2. 读取已保存的倒计时设置
   try {
     const metaResponse = await admin.graphql(`
       #graphql
@@ -74,6 +96,7 @@ export const loader = async ({ request }) => {
     console.error("Failed to load metafield settings:", metaErr);
   }
 
+  // 3. 加载店铺商品用于预览
   try {
     const prodResponse = await admin.graphql(`
       #graphql
@@ -113,13 +136,41 @@ export const loader = async ({ request }) => {
     console.error("Failed to load store products:", prodErr);
   }
 
-  return { settings, storeProducts };
+  return { settings, storeProducts, hasActivePayment };
 };
 
 export const action = async ({ request }) => {
-  const { admin } = await authenticate.admin(request);
+  const { admin, billing, session } = await authenticate.admin(request);
   const formData = await request.formData();
   const intent = String(formData.get("intent") ?? "save");
+
+  // 1. 发起订阅请求（月付 $78 / 年付 $798）
+  if (intent === "subscribe") {
+    try {
+      const planType = String(formData.get("planType") ?? "monthly");
+      const selectedPlan = planType === "annual" ? ANNUAL_PLAN : MONTHLY_PLAN;
+      const returnUrl = `https://${session.shop}/admin/apps/${process.env.SHOPIFY_API_KEY}`;
+
+      await billing.request({
+        session,
+        plan: selectedPlan,
+        isTest: IS_TEST_BILLING,
+        returnUrl,
+      });
+    } catch (error) {
+      if (error instanceof Response) {
+        const redirectUrl =
+          error.headers.get("X-Shopify-API-Request-Failure-Reauthorize-Url") ||
+          error.headers.get("Location");
+
+        if (redirectUrl) {
+          return { confirmationUrl: redirectUrl };
+        }
+        throw error;
+      }
+      throw error;
+    }
+  }
 
   try {
     const appRes = await admin.graphql(`
@@ -144,7 +195,7 @@ export const action = async ({ request }) => {
       return { success: false, error: "Cannot find currentAppInstallation ID." };
     }
 
-    // 提前结束活动：删除自动折扣并关闭倒计时
+    // 2. 提前结束活动：删除自动折扣并关闭倒计时
     if (intent === "stop") {
       if (existingSettings.discountId) {
         try {
@@ -215,7 +266,7 @@ export const action = async ({ request }) => {
       return { success: true, stopped: true, savedSettings: stoppedPayload };
     }
 
-    // 保存并启动倒计时 + 自动创建/更新 10% OFF 自动折扣
+    // 3. 保存并启动倒计时 + 自动创建/更新 10% OFF 自动折扣
     const hoursNum = Math.max(0, Math.min(99, parseInt(String(formData.get("hours") ?? "0"), 10) || 0));
     const minutesNum = Math.max(0, Math.min(59, parseInt(String(formData.get("minutes") ?? "0"), 10) || 0));
     const totalMs = (hoursNum * 60 + minutesNum) * 60 * 1000;
@@ -361,7 +412,7 @@ export const action = async ({ request }) => {
 };
 
 export default function ProductTimerIndex() {
-  const { settings, storeProducts } = useLoaderData();
+  const { settings, storeProducts, hasActivePayment } = useLoaderData();
   const actionData = useActionData();
   const navigation = useNavigation();
   const submit = useSubmit();
@@ -399,10 +450,29 @@ export default function ProductTimerIndex() {
     syncFormFromData(settings);
   }, [settings]);
 
-  const isSaving = navigation.state === "submitting";
+  const submittingIntent =
+    navigation.state === "submitting"
+      ? String(navigation.formData?.get("intent") ?? "")
+      : "";
+  const isSaving =
+    navigation.state === "submitting" && submittingIntent !== "subscribe";
+  const submittingPlan =
+    submittingIntent === "subscribe"
+      ? String(navigation.formData?.get("planType") ?? "")
+      : null;
+
   const isDealLive = isActive && endsAt && new Date(endsAt).getTime() > Date.now();
 
   useEffect(() => {
+    if (actionData?.confirmationUrl) {
+      if (window.top) {
+        window.top.location.href = actionData.confirmationUrl;
+      } else {
+        window.location.href = actionData.confirmationUrl;
+      }
+      return;
+    }
+
     if (actionData?.success) {
       if (actionData.savedSettings) {
         syncFormFromData(actionData.savedSettings);
@@ -430,6 +500,10 @@ export default function ProductTimerIndex() {
 
   const handleStop = () => {
     submit({ intent: "stop" }, { method: "post" });
+  };
+
+  const handleSubscribe = (planType) => {
+    submit({ intent: "subscribe", planType }, { method: "post" });
   };
 
   const currentProduct = storeProducts[selectedProductIndex] || {
@@ -472,6 +546,97 @@ export default function ProductTimerIndex() {
               {isSaving ? "Saving..." : (saved ? "✓ Saved & Synced" : "Save & Publish (10% Off)")}
             </button>
           </div>
+        </div>
+
+        {/* 双订阅计划展示区：月付 $78 / 年付 $798 */}
+        <div style={{ background: "#ffffff", borderRadius: "12px", padding: "20px 24px", border: "1px solid #e3e5e7", boxShadow: "0 1px 3px rgba(0,0,0,0.04)", marginBottom: "24px" }}>
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: hasActivePayment ? "0" : "16px" }}>
+            <div>
+              <div style={{ display: "flex", alignItems: "center", gap: "8px", marginBottom: "4px" }}>
+                <h2 style={{ fontSize: "16px", fontWeight: "700", margin: 0 }}>Subscription Plan</h2>
+                <span style={{
+                  backgroundColor: hasActivePayment ? "#e3f1df" : "#e4e5e7",
+                  color: hasActivePayment ? "#108043" : "#202223",
+                  fontSize: "11px",
+                  fontWeight: "700",
+                  padding: "2px 9px",
+                  borderRadius: "12px",
+                }}>
+                  {hasActivePayment ? "Pro Active" : "Free Plan"}
+                </span>
+              </div>
+              <p style={{ fontSize: "13px", color: "#616a75", margin: 0 }}>
+                {hasActivePayment
+                  ? "Your Pro subscription is active. Enjoy unlimited flash deal campaigns and priority support."
+                  : "Upgrade to Pro to unlock unlimited countdown campaigns, automatic discount sync, and priority support."}
+              </p>
+            </div>
+          </div>
+
+          {!hasActivePayment && (
+            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "16px", marginTop: "12px" }}>
+              {/* 月付选项：$78 */}
+              <div style={{ border: "1px solid #dcdfe3", borderRadius: "10px", padding: "18px", display: "flex", flexDirection: "column", justifyContent: "space-between" }}>
+                <div>
+                  <h3 style={{ fontSize: "15px", fontWeight: "700", margin: "0 0 6px 0" }}>Monthly Plan</h3>
+                  <div style={{ fontSize: "24px", fontWeight: "800", color: "#111213", marginBottom: "6px" }}>
+                    $78 <span style={{ fontSize: "13px", color: "#616a75", fontWeight: "normal" }}>/ month</span>
+                  </div>
+                  <p style={{ fontSize: "12.5px", color: "#616a75", margin: 0 }}>Billed every 30 days. Cancel anytime.</p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => handleSubscribe("monthly")}
+                  disabled={Boolean(submittingPlan)}
+                  style={{
+                    marginTop: "16px",
+                    backgroundColor: "#111213",
+                    color: "#ffffff",
+                    border: "none",
+                    padding: "10px 16px",
+                    borderRadius: "8px",
+                    fontSize: "13px",
+                    fontWeight: "600",
+                    cursor: submittingPlan ? "not-allowed" : "pointer",
+                  }}
+                >
+                  {submittingPlan === "monthly" ? "Redirecting..." : "Subscribe Monthly ($78/mo)"}
+                </button>
+              </div>
+
+              {/* 年付选项：$798 */}
+              <div style={{ border: "2px solid #108043", borderRadius: "10px", padding: "18px", display: "flex", flexDirection: "column", justifyContent: "space-between", position: "relative", backgroundColor: "#fafdfb" }}>
+                <span style={{ position: "absolute", top: "-10px", right: "14px", backgroundColor: "#108043", color: "#ffffff", fontSize: "10px", fontWeight: "700", padding: "2px 9px", borderRadius: "10px", textTransform: "uppercase" }}>
+                  Save ~15%
+                </span>
+                <div>
+                  <h3 style={{ fontSize: "15px", fontWeight: "700", margin: "0 0 6px 0" }}>Annual Plan</h3>
+                  <div style={{ fontSize: "24px", fontWeight: "800", color: "#111213", marginBottom: "6px" }}>
+                    $798 <span style={{ fontSize: "13px", color: "#616a75", fontWeight: "normal" }}>/ year</span>
+                  </div>
+                  <p style={{ fontSize: "12.5px", color: "#616a75", margin: 0 }}>$66.50/mo equivalent ($138 off per year). Billed once per year.</p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => handleSubscribe("annual")}
+                  disabled={Boolean(submittingPlan)}
+                  style={{
+                    marginTop: "16px",
+                    backgroundColor: "#108043",
+                    color: "#ffffff",
+                    border: "none",
+                    padding: "10px 16px",
+                    borderRadius: "8px",
+                    fontSize: "13px",
+                    fontWeight: "600",
+                    cursor: submittingPlan ? "not-allowed" : "pointer",
+                  }}
+                >
+                  {submittingPlan === "annual" ? "Redirecting..." : "Subscribe Annual ($798/yr)"}
+                </button>
+              </div>
+            </div>
+          )}
         </div>
 
         {isDealLive && (

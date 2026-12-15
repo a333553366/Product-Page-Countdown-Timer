@@ -2,9 +2,13 @@ import {
   ApiVersion,
   AppDistribution,
   shopifyApp,
+  BillingInterval,
 } from "@shopify/shopify-app-react-router/server";
 import { PrismaSessionStorage } from "@shopify/shopify-app-session-storage-prisma";
 import prisma from "./db.server";
+
+export const MONTHLY_PLAN = "Pro Monthly Plan";
+export const ANNUAL_PLAN = "Pro Annual Plan";
 
 const defaultScopes = ["read_products", "write_products"];
 
@@ -17,6 +21,26 @@ const shopify = shopifyApp({
   authPathPrefix: "/auth",
   sessionStorage: new PrismaSessionStorage(prisma),
   distribution: AppDistribution.AppStore,
+  billing: {
+    [MONTHLY_PLAN]: {
+      lineItems: [
+        {
+          amount: 78,
+          currencyCode: "USD",
+          interval: BillingInterval.Every30Days,
+        },
+      ],
+    },
+    [ANNUAL_PLAN]: {
+      lineItems: [
+        {
+          amount: 798,
+          currencyCode: "USD",
+          interval: BillingInterval.Annual,
+        },
+      ],
+    },
+  },
   future: {
     removeRest: true,
     expiringOfflineAccessTokens: true,
